@@ -1,0 +1,6 @@
+{
+  "name": "SkyRoot",
+  "description": "Open-source hybrid local LLM and fast cloud AI automation agent for rooted Android devices, featuring XML-first UI parsing, persistent su shell execution, and glowing edge overlay feedback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

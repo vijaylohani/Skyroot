@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">SkyRoot</string>
+    <string name="accessibility_service_label">SkyRoot Fast UI Bridge</string>
+    <string name="accessibility_service_description">Reads the active screen hierarchy directly from memory for zero-lag XML-first automation, dispatches gestures when root shell is unavailable, and supports volume-key voice triggers.</string>
+    <string name="tab_control">Cockpit</string>
+    <string name="tab_inspector">Trace</string>
+    <string name="tab_engine">Engine</string>
+    <string name="cmd_placeholder">Tell SkyRoot what to automate (e.g. Open Settings and check battery)…</string>
+    <string name="btn_launch_agent">Run Agent</string>
+    <string name="btn_stop_agent">Stop</string>
+    <string name="btn_voice_trigger">Voice Trigger</string>
+    <string name="hud_stop_symbol">✕</string>
+    <string name="hud_mic_label">MIC</string>
+    <string name="wake_chhotu_listening">✦ Chhotu listening…</string>
+    <string name="wake_chhotu_standby">Continuous mic standby</string>
+    <string name="top_circle_desc">Toggle continuous listening mic circle</string>
+</resources>
