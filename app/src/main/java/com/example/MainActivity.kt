@@ -52,6 +52,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.HybridAgentRouter
 import com.example.ai.WakeWordMatcher
 import com.example.ai.configureAppCheck
 import com.example.service.HudOverlayBus
@@ -137,6 +138,8 @@ private fun SkyRootAppShell(
     val runState by viewModel.runState.collectAsStateWithLifecycle()
     val pendingSafetyPrompt by viewModel.pendingSafetyPrompt.collectAsStateWithLifecycle()
     val recentRuns by viewModel.recentRuns.collectAsStateWithLifecycle()
+    val savedSkills by viewModel.savedSkills.collectAsStateWithLifecycle()
+    val userMemories by viewModel.userMemories.collectAsStateWithLifecycle()
     val liveTree by viewModel.liveTreePreview.collectAsStateWithLifecycle()
     val diagnosticLogs by viewModel.diagnosticLogs.collectAsStateWithLifecycle()
     val isListeningVoice by viewModel.isListeningVoice.collectAsStateWithLifecycle()
@@ -183,6 +186,10 @@ private fun SkyRootAppShell(
                     .trim()
                 if (partial.isNotEmpty()) {
                     viewModel.updateCommandInput(partial)
+                    val fastApp = HybridAgentRouter.extractSimpleAppLaunchTarget(partial)
+                    if (fastApp != null) {
+                        HudOverlayBus.emitVoiceDiagnostic("INFO", "Speculative fast-path ready: open \"$fastApp\"")
+                    }
                 }
             }
 
@@ -208,6 +215,7 @@ private fun SkyRootAppShell(
         val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk, it clicks...")
         }
         sr.startListening(recIntent)
@@ -367,6 +375,8 @@ private fun SkyRootAppShell(
 
                         SkyRootTab.INSPECTOR -> InspectorScreen(
                             recentRuns = recentRuns,
+                            savedSkills = savedSkills,
+                            userMemories = userMemories,
                             liveTree = liveTree,
                             diagnosticLogs = diagnosticLogs,
                             observeSteps = viewModel::observeStepsForRun,
@@ -376,6 +386,9 @@ private fun SkyRootAppShell(
                                 viewModel.updateCommandInput(goal)
                                 viewModel.startAgent(goal)
                             },
+                            onAddMemory = viewModel::addUserMemory,
+                            onDeleteMemory = viewModel::deleteUserMemory,
+                            onDeleteSkill = viewModel::deleteSkill,
                             onClearHistory = viewModel::clearHistory,
                             onClearLogs = viewModel::clearDiagnosticLogs,
                             modifier = Modifier.weight(1f)

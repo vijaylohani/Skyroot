@@ -12,6 +12,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "agent_runs")
@@ -56,6 +58,32 @@ data class AgentStepEntity(
     val timestampMs: Long
 )
 
+@Entity(
+    tableName = "app_skills",
+    indices = [Index(value = ["goalPattern"], unique = true)]
+)
+data class AppSkillEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val goalPattern: String,
+    val rawGoalExample: String,
+    val packageName: String,
+    val actionSequenceJson: String,
+    val successCount: Int = 1,
+    val lastUsedMs: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "user_memories",
+    indices = [Index(value = ["aliasKey"], unique = true)]
+)
+data class UserMemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val aliasKey: String,
+    val resolvedValue: String,
+    val category: String = "FACT",
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface AgentRunDao {
     @Query("SELECT * FROM agent_runs ORDER BY startedAtMs DESC LIMIT 50")
@@ -88,17 +116,98 @@ interface AgentRunDao {
     suspend fun clearAll()
 }
 
+@Dao
+interface AppSkillDao {
+    @Query("SELECT * FROM app_skills ORDER BY lastUsedMs DESC LIMIT 100")
+    fun observeSkills(): Flow<List<AppSkillEntity>>
+
+    @Query("SELECT * FROM app_skills ORDER BY lastUsedMs DESC LIMIT 100")
+    suspend fun getAllSkills(): List<AppSkillEntity>
+
+    @Query("SELECT * FROM app_skills WHERE goalPattern = :pattern LIMIT 1")
+    suspend fun findByPattern(pattern: String): AppSkillEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSkill(skill: AppSkillEntity): Long
+
+    @Query("DELETE FROM app_skills WHERE id = :id")
+    suspend fun deleteSkill(id: Long)
+
+    @Query("DELETE FROM app_skills")
+    suspend fun clearSkills()
+}
+
+@Dao
+interface UserMemoryDao {
+    @Query("SELECT * FROM user_memories ORDER BY updatedAtMs DESC LIMIT 100")
+    fun observeMemories(): Flow<List<UserMemoryEntity>>
+
+    @Query("SELECT * FROM user_memories ORDER BY updatedAtMs DESC LIMIT 100")
+    suspend fun getAllMemories(): List<UserMemoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMemory(memory: UserMemoryEntity): Long
+
+    @Query("DELETE FROM user_memories WHERE id = :id")
+    suspend fun deleteMemory(id: Long)
+
+    @Query("DELETE FROM user_memories")
+    suspend fun clearMemories()
+}
+
 @Database(
-    entities = [AgentRunEntity::class, AgentStepEntity::class],
-    version = 1,
+    entities = [
+        AgentRunEntity::class,
+        AgentStepEntity::class,
+        AppSkillEntity::class,
+        UserMemoryEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class AgentDatabase : RoomDatabase() {
     abstract fun agentRunDao(): AgentRunDao
+    abstract fun appSkillDao(): AppSkillDao
+    abstract fun userMemoryDao(): UserMemoryDao
 
     companion object {
         @Volatile
         private var INSTANCE: AgentDatabase? = null
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `app_skills` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `goalPattern` TEXT NOT NULL,
+                        `rawGoalExample` TEXT NOT NULL,
+                        `packageName` TEXT NOT NULL,
+                        `actionSequenceJson` TEXT NOT NULL,
+                        `successCount` INTEGER NOT NULL,
+                        `lastUsedMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_app_skills_goalPattern` ON `app_skills` (`goalPattern`)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `user_memories` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `aliasKey` TEXT NOT NULL,
+                        `resolvedValue` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_user_memories_aliasKey` ON `user_memories` (`aliasKey`)"
+                )
+            }
+        }
 
         fun getInstance(context: Context): AgentDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -107,8 +216,9 @@ abstract class AgentDatabase : RoomDatabase() {
                     AgentDatabase::class.java,
                     "skyroot_telemetry.db"
                 )
+                    .addMigrations(MIGRATION_1_2)
+                    // Keep only fallbackToDestructiveMigration; calling OnDowngrade afterwards flips requireMigration back to true in Room.
                     .fallbackToDestructiveMigration(dropAllTables = true)
-                    .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -116,8 +226,14 @@ abstract class AgentDatabase : RoomDatabase() {
     }
 }
 
-class TelemetryRepository(private val dao: AgentRunDao) {
+class TelemetryRepository(
+    private val dao: AgentRunDao,
+    private val skillDao: AppSkillDao? = null,
+    private val memoryDao: UserMemoryDao? = null
+) {
     val recentRuns: Flow<List<AgentRunEntity>> = dao.observeRuns()
+    val savedSkills: Flow<List<AppSkillEntity>> = skillDao?.observeSkills() ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    val userMemories: Flow<List<UserMemoryEntity>> = memoryDao?.observeMemories() ?: kotlinx.coroutines.flow.flowOf(emptyList())
 
     fun stepsForRun(runId: Long): Flow<List<AgentStepEntity>> = dao.observeStepsForRun(runId)
 
@@ -159,4 +275,80 @@ class TelemetryRepository(private val dao: AgentRunDao) {
     }
 
     suspend fun clearHistory() = dao.clearAll()
+
+    suspend fun getAllSkills(): List<AppSkillEntity> = skillDao?.getAllSkills().orEmpty()
+
+    suspend fun saveSkill(
+        goalPattern: String,
+        rawGoalExample: String,
+        packageName: String,
+        actionSequenceJson: String
+    ) {
+        val daoRef = skillDao ?: return
+        if (goalPattern.isBlank() || actionSequenceJson.isBlank() || actionSequenceJson == "[]") return
+        val existing = daoRef.findByPattern(goalPattern)
+        val now = System.currentTimeMillis()
+        if (existing != null) {
+            daoRef.upsertSkill(
+                existing.copy(
+                    packageName = packageName.ifBlank { existing.packageName },
+                    actionSequenceJson = actionSequenceJson,
+                    successCount = existing.successCount + 1,
+                    lastUsedMs = now
+                )
+            )
+        } else {
+            daoRef.upsertSkill(
+                AppSkillEntity(
+                    goalPattern = goalPattern,
+                    rawGoalExample = rawGoalExample.take(120),
+                    packageName = packageName,
+                    actionSequenceJson = actionSequenceJson,
+                    successCount = 1,
+                    lastUsedMs = now
+                )
+            )
+        }
+    }
+
+    suspend fun touchSkillUsed(skill: AppSkillEntity) {
+        skillDao?.upsertSkill(
+            skill.copy(
+                successCount = skill.successCount + 1,
+                lastUsedMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteSkill(id: Long) {
+        skillDao?.deleteSkill(id)
+    }
+
+    suspend fun clearSkills() {
+        skillDao?.clearSkills()
+    }
+
+    suspend fun getAllMemories(): List<UserMemoryEntity> = memoryDao?.getAllMemories().orEmpty()
+
+    suspend fun upsertMemory(aliasKey: String, resolvedValue: String, category: String = "FACT") {
+        val key = aliasKey.trim().lowercase()
+        val value = resolvedValue.trim()
+        if (key.isEmpty() || value.isEmpty()) return
+        memoryDao?.upsertMemory(
+            UserMemoryEntity(
+                aliasKey = key,
+                resolvedValue = value,
+                category = category.uppercase(),
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteMemory(id: Long) {
+        memoryDao?.deleteMemory(id)
+    }
+
+    suspend fun clearMemories() {
+        memoryDao?.clearMemories()
+    }
 }

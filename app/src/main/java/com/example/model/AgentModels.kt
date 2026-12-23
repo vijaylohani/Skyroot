@@ -72,7 +72,8 @@ data class UiNode(
     val clickable: Boolean,
     val editable: Boolean,
     val scrollable: Boolean,
-    val bounds: String
+    val bounds: String,
+    val isPassword: Boolean = false
 ) {
     fun bestLabel(): String {
         val primary = text.trim().ifEmpty { contentDesc.trim() }
@@ -162,6 +163,17 @@ data class TargetBoxOverlay(
     val id: Long = System.nanoTime()
 )
 
+data class NumberedBadgeOverlay(
+    val number: Int,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val centerX: Int,
+    val centerY: Int,
+    val label: String
+)
+
 data class DiagnosticLogEntry(
     val timestampMs: Long = System.currentTimeMillis(),
     val tag: String,
@@ -226,5 +238,7 @@ data class AgentSettings(
     val tapRippleEnabled: Boolean = true,
     val floatingMicOrbEnabled: Boolean = false,
     val volumeDoublePressStop: Boolean = true,
-    val wakeWordEnabled: Boolean = true
+    val wakeWordEnabled: Boolean = true,
+    val voiceRepliesEnabled: Boolean = true,
+    val privacyShieldEnabled: Boolean = true
 )

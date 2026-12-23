@@ -42,6 +42,8 @@ class SettingsRepository(private val context: Context) {
         val FLOATING_MIC_ORB = booleanPreferencesKey("floating_mic_orb")
         val VOLUME_DOUBLE_PRESS_STOP = booleanPreferencesKey("volume_double_press_stop")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val VOICE_REPLIES_ENABLED = booleanPreferencesKey("voice_replies_enabled")
+        val PRIVACY_SHIELD_ENABLED = booleanPreferencesKey("privacy_shield_enabled")
     }
 
     val settingsFlow: Flow<AgentSettings> = context.dataStore.data.map { prefs ->
@@ -72,6 +74,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.FLOATING_MIC_ORB] = updated.floatingMicOrbEnabled
             prefs[Keys.VOLUME_DOUBLE_PRESS_STOP] = updated.volumeDoublePressStop
             prefs[Keys.WAKE_WORD_ENABLED] = updated.wakeWordEnabled
+            prefs[Keys.VOICE_REPLIES_ENABLED] = updated.voiceRepliesEnabled
+            prefs[Keys.PRIVACY_SHIELD_ENABLED] = updated.privacyShieldEnabled
         }
     }
 
@@ -101,6 +105,8 @@ class SettingsRepository(private val context: Context) {
         tapRippleEnabled = prefs[Keys.TAP_RIPPLE] ?: true,
         floatingMicOrbEnabled = prefs[Keys.FLOATING_MIC_ORB] ?: false,
         volumeDoublePressStop = prefs[Keys.VOLUME_DOUBLE_PRESS_STOP] ?: true,
-        wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true
+        wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: true,
+        voiceRepliesEnabled = prefs[Keys.VOICE_REPLIES_ENABLED] ?: true,
+        privacyShieldEnabled = prefs[Keys.PRIVACY_SHIELD_ENABLED] ?: true
     )
 }

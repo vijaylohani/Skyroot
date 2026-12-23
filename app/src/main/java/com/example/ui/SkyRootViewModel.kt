@@ -14,13 +14,18 @@ import com.example.agent.ScreenChangeDetector
 import com.example.ai.CloudAiClient
 import com.example.ai.HybridAgentRouter
 import com.example.ai.LocalLlamaClient
+import com.example.ai.MemoryAndSkillMatcher
+import com.example.ai.NumberedBadgeHelper
+import com.example.ai.PrivacyGuard
 import com.example.ai.SafetyGate
 import com.example.ai.TaskMilestonePlanner
 import com.example.data.AgentDatabase
 import com.example.data.AgentRunEntity
 import com.example.data.AgentStepEntity
+import com.example.data.AppSkillEntity
 import com.example.data.SettingsRepository
 import com.example.data.TelemetryRepository
+import com.example.data.UserMemoryEntity
 import com.example.model.AgentAction
 import com.example.model.AgentSettings
 import com.example.model.AgentStepTrace
@@ -31,13 +36,17 @@ import com.example.model.RoutingMode
 import com.example.model.SystemHealth
 import com.example.model.UiTreeSnapshot
 import com.example.root.PersistentRootShell
+import com.example.service.Earcon
 import com.example.service.HudCommand
 import com.example.service.HudOverlayBus
 import com.example.service.SkyRootAccessibilityService
 import com.example.service.SkyRootOverlayService
+import com.example.service.VoiceFeedbackManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,7 +92,8 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
     private val appContext = application.applicationContext
     private val settingsRepo = SettingsRepository(appContext)
     private val db = AgentDatabase.getInstance(appContext)
-    private val telemetryRepo = TelemetryRepository(db.agentRunDao())
+    private val telemetryRepo = TelemetryRepository(db.agentRunDao(), db.appSkillDao(), db.userMemoryDao())
+    private val voiceFeedback = VoiceFeedbackManager(appContext)
 
     private val localClient = LocalLlamaClient()
     private val cloudClient = CloudAiClient()
@@ -95,6 +105,12 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
         .stateIn(viewModelScope, SharingStarted.Eagerly, AgentSettings())
 
     val recentRuns: StateFlow<List<AgentRunEntity>> = telemetryRepo.recentRuns
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val savedSkills: StateFlow<List<AppSkillEntity>> = telemetryRepo.savedSkills
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val userMemories: StateFlow<List<UserMemoryEntity>> = telemetryRepo.userMemories
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _health = MutableStateFlow(SystemHealth())
@@ -124,18 +140,23 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
         val goal: String,
         val packageName: String,
         val lastAction: String,
+        val lastExtractedFact: String = "",
         val timestampMs: Long
     )
 
-    private val sessionMemory = ArrayDeque<TurnMemory>(6)
+    private val memoryRetentionMs = 30 * 60_000L
+    private val sessionMemory = ArrayDeque<TurnMemory>(8)
 
     private fun formatSessionContext(): String {
         val now = System.currentTimeMillis()
-        val recent = sessionMemory.filter { now - it.timestampMs <= 180_000L }.takeLast(4)
+        val recent = sessionMemory.filter { now - it.timestampMs <= memoryRetentionMs }.takeLast(4)
         if (recent.isEmpty()) return ""
+        val latestFact = recent.lastOrNull { it.lastExtractedFact.isNotBlank() }?.let { t ->
+            "\nWORKING_FACT (from ${t.packageName}): ${t.lastExtractedFact}"
+        }.orEmpty()
         return recent.joinToString("\n") { t ->
             "- In ${t.packageName.ifBlank { "screen" }}, user said \"${t.goal}\" -> ${t.lastAction}"
-        }
+        } + latestFact
     }
 
     private fun resolveContextualGoal(rawGoal: String): String {
@@ -147,7 +168,7 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
         )
         if (lower in followUps) {
             val prev = sessionMemory.lastOrNull()
-            if (prev != null && (System.currentTimeMillis() - prev.timestampMs) <= 180_000L) {
+            if (prev != null && (System.currentTimeMillis() - prev.timestampMs) <= memoryRetentionMs) {
                 val actLower = prev.lastAction.lowercase()
                 return when {
                     "scroll down" in actLower -> "scroll down (follow-up: $clean)"
@@ -165,12 +186,14 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
             settingsRepo.settingsFlow.distinctUntilChanged().collect { s ->
                 SkyRootAccessibilityService.volumeVoiceTriggerEnabled = s.volumeDoublePressStop
                 SkyRootAccessibilityService.volumeDoublePressStopEnabled = s.volumeDoublePressStop
+                voiceFeedback.setEnabled(s.voiceRepliesEnabled)
                 HudOverlayBus.updateHudFlags(
                     glowingEdge = s.glowingEdgeEnabled,
                     brainPill = s.liveBrainPillEnabled,
                     tapRipple = s.tapRippleEnabled,
                     floatingMicOrb = s.floatingMicOrbEnabled,
-                    wakeWordEnabled = s.wakeWordEnabled
+                    wakeWordEnabled = s.wakeWordEnabled,
+                    voiceFeedbackEnabled = s.voiceRepliesEnabled
                 )
                 SkyRootOverlayService.syncService(
                     appContext,
@@ -213,7 +236,20 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                 appendLog("VoiceVAD", level, msg)
             }
         }
+        viewModelScope.launch {
+            HudOverlayBus.bargeInEvents.collect { transcript ->
+                appendLog("BargeIn", "WARN", "Voice interruption heard: \"$transcript\"")
+                stopAgent(reason = "Stopped by voice: \"$transcript\"")
+                voiceFeedback.speak("Okay, ruk gaya")
+                showFloatingNotice("Barge-In Stop", "Okay, ruk gaya (\"$transcript\")", isError = false)
+            }
+        }
         refreshHealth()
+    }
+
+    override fun onCleared() {
+        voiceFeedback.release()
+        super.onCleared()
     }
 
     private fun appendLog(tag: String, level: String, message: String) {
@@ -244,6 +280,21 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearHistory() {
         viewModelScope.launch { telemetryRepo.clearHistory() }
+    }
+
+    fun addUserMemory(alias: String, value: String, category: String = "FACT") {
+        viewModelScope.launch {
+            telemetryRepo.upsertMemory(alias, value, category)
+            appendLog("Memory", "INFO", "Saved memory \"$alias\" -> \"$value\"")
+        }
+    }
+
+    fun deleteUserMemory(id: Long) {
+        viewModelScope.launch { telemetryRepo.deleteMemory(id) }
+    }
+
+    fun deleteSkill(id: Long) {
+        viewModelScope.launch { telemetryRepo.deleteSkill(id) }
     }
 
     fun resolveSafetyPrompt(approved: Boolean) {
@@ -371,7 +422,145 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                 SkyRootOverlayService.syncService(appContext, true)
             }
 
+            // 0A. Zero-LLM Numbered Overlay Badge Commands ("show numbers" / "hide numbers" / "2 dabao")
+            if (NumberedBadgeHelper.isShowNumbersRequest(typedGoal)) {
+                val snap = engine.captureUiTree(cfg)
+                val badges = NumberedBadgeHelper.buildBadgesForSnapshot(snap, includeAllInteractive = true)
+                HudOverlayBus.emitNumberedBadges(badges)
+                val msg = if (badges.isEmpty()) "No labeled clickable buttons found." else "Showing ${badges.size} numbers. Say e.g. '2 dabao'."
+                voiceFeedback.playEarcon(Earcon.DONE)
+                voiceFeedback.speak(msg)
+                showFloatingNotice("Numbered Badges", msg, isError = badges.isEmpty())
+                _runState.value = AgentRunUiState.Completed(goal = typedGoal, summary = msg, steps = emptyList())
+                telemetryRepo.finishRun(runId, "COMPLETED", 0, 0, 0, 0)
+                return@launch
+            }
+            if (NumberedBadgeHelper.isClearNumbersRequest(typedGoal)) {
+                HudOverlayBus.clearNumberedBadges()
+                val msg = "Numbered badges cleared."
+                voiceFeedback.playEarcon(Earcon.TAP)
+                _runState.value = AgentRunUiState.Completed(goal = typedGoal, summary = msg, steps = emptyList())
+                telemetryRepo.finishRun(runId, "COMPLETED", 0, 0, 0, 0)
+                return@launch
+            }
+            val chosenBadge = NumberedBadgeHelper.resolveNumberedBadgeChoice(
+                typedGoal,
+                HudOverlayBus.state.value.numberedBadges
+            )
+            if (chosenBadge != null) {
+                HudOverlayBus.clearNumberedBadges()
+                val snap = engine.captureUiTree(cfg)
+                val tapAction = AgentAction(
+                    action = "tap",
+                    x = chosenBadge.centerX,
+                    y = chosenBadge.centerY,
+                    reason = "Badge #${chosenBadge.number}: ${chosenBadge.label}",
+                    rawJson = "tap ${chosenBadge.centerX} ${chosenBadge.centerY}"
+                )
+                val outcome = engine.executeAction(
+                    action = tapAction,
+                    snapshot = snap,
+                    settings = cfg,
+                    onTargetBox = { HudOverlayBus.emitTargetBox(it) },
+                    onPointerMove = { x, y, lbl -> HudOverlayBus.emitPointerMove(x, y, BrainSource.LOCAL, lbl) },
+                    onTapHighlight = { x, y, lbl -> HudOverlayBus.emitTapRipple(x, y, BrainSource.LOCAL, lbl) },
+                    onSwipeHighlight = { x1, y1, x2, y2, lbl -> HudOverlayBus.emitSwipeTrail(x1, y1, x2, y2, BrainSource.LOCAL, lbl) }
+                )
+                voiceFeedback.playEarcon(if (outcome.success) Earcon.TAP else Earcon.ERROR)
+                voiceFeedback.speak(if (outcome.success) "Tapped ${chosenBadge.number}" else "Tap failed")
+                val trace = AgentStepTrace(1, BrainSource.LOCAL, tapAction, outcome.success, outcome.summary, 0L, outcome.executionMs, snap.nodes.size, snap.packageName, false)
+                _runState.value = AgentRunUiState.Completed(goal = typedGoal, summary = outcome.summary, steps = listOf(trace))
+                telemetryRepo.finishRun(runId, if (outcome.success) "COMPLETED" else "ERROR", 1, 1, 0, 0)
+                return@launch
+            }
+
             try {
+                val relevantMemories = MemoryAndSkillMatcher.selectTopRelevantMemories(
+                    goal = typedGoal,
+                    memories = telemetryRepo.getAllMemories(),
+                    topK = 5
+                )
+                val userMemoryContext = MemoryAndSkillMatcher.formatUserMemoryPromptBlock(relevantMemories)
+
+                // 0B. App-Skill / Macro Cache (Zero-LLM Replay of previously verified multi-step tasks)
+                if (cfg.executionMode == ExecutionMode.DRIVE && MemoryAndSkillMatcher.isReusableSkillGoal(typedGoal)) {
+                    val matchedSkill = MemoryAndSkillMatcher.findBestMatchingSkill(
+                        goal = typedGoal,
+                        skills = telemetryRepo.getAllSkills()
+                    )
+                    if (matchedSkill != null) {
+                        val cachedActions = MemoryAndSkillMatcher.deserializeActionsFromJson(matchedSkill.actionSequenceJson)
+                        if (cachedActions.isNotEmpty()) {
+                            appendLog("SkillCache", "INFO", "Replaying cached skill \"${matchedSkill.rawGoalExample}\" (${cachedActions.size} steps, 0 LLM calls)")
+                            HudOverlayBus.setAgentStatus(true, BrainSource.LOCAL, "Replaying saved skill (${cachedActions.size} steps)...")
+                            var replayOk = true
+                            var replaySnap = engine.captureUiTree(cfg)
+                            for ((idx, cachedAct) in cachedActions.withIndex()) {
+                                val beforeChange = SkyRootAccessibilityService.lastUiChangeUptimeMs
+                                val outcome = engine.executeAction(
+                                    action = cachedAct,
+                                    snapshot = replaySnap,
+                                    settings = cfg,
+                                    onTargetBox = { HudOverlayBus.emitTargetBox(it) },
+                                    onPointerMove = { x, y, lbl -> HudOverlayBus.emitPointerMove(x, y, BrainSource.LOCAL, lbl) },
+                                    onTapHighlight = { x, y, lbl -> HudOverlayBus.emitTapRipple(x, y, BrainSource.LOCAL, lbl) },
+                                    onSwipeHighlight = { x1, y1, x2, y2, lbl -> HudOverlayBus.emitSwipeTrail(x1, y1, x2, y2, BrainSource.LOCAL, lbl) }
+                                )
+                                localCount++
+                                traces.add(
+                                    AgentStepTrace(
+                                        stepNumber = idx + 1,
+                                        brainSource = BrainSource.LOCAL,
+                                        action = cachedAct,
+                                        outcomeOk = outcome.success,
+                                        outcomeDetail = "[Skill] ${outcome.summary}",
+                                        inferenceMs = 0L,
+                                        executionMs = outcome.executionMs,
+                                        nodeCount = replaySnap.nodes.size,
+                                        packageName = replaySnap.packageName,
+                                        usedVisionFallback = false
+                                    )
+                                )
+                                if (!outcome.success) {
+                                    replayOk = false
+                                    appendLog("SkillCache", "WARN", "Cached step ${idx + 1} missed (${outcome.summary}); falling back to live planner")
+                                    break
+                                }
+                                voiceFeedback.playEarcon(Earcon.TAP)
+                                SkyRootAccessibilityService.awaitUiChange(
+                                    afterUptimeMs = beforeChange,
+                                    timeoutMs = if (cachedAct.action == "open_app") 1400L else 420L
+                                )
+                                delay(80L)
+                                replaySnap = engine.captureUiTree(cfg)
+                            }
+                            if (replayOk) {
+                                telemetryRepo.touchSkillUsed(matchedSkill)
+                                val summary = "Replayed saved skill (${cachedActions.size} steps, 0 cloud calls)."
+                                telemetryRepo.finishRun(runId, "COMPLETED", traces.size, localCount, 0, 0)
+                                _runState.value = AgentRunUiState.Completed(goal = goal, summary = summary, steps = traces.toList())
+                                voiceFeedback.playEarcon(Earcon.DONE)
+                                voiceFeedback.speak("Done")
+                                showFloatingNotice("Skill Replayed ⚡", summary, isError = false)
+                                val fact = MemoryAndSkillMatcher.extractFactFromSnapshot(typedGoal, replaySnap)
+                                if (sessionMemory.size >= 7) sessionMemory.removeFirst()
+                                sessionMemory.addLast(
+                                    TurnMemory(
+                                        goal = typedGoal,
+                                        packageName = replaySnap.packageName,
+                                        lastAction = "skill: ${matchedSkill.rawGoalExample}",
+                                        lastExtractedFact = fact,
+                                        timestampMs = System.currentTimeMillis()
+                                    )
+                                )
+                                return@launch
+                            }
+                            traces.clear()
+                            localCount = 0
+                        }
+                    }
+                }
+
                 val ping = localClient.ping(cfg.localServerUrl)
                 val localOnline = ping.online
                 _health.value = _health.value.copy(
@@ -381,8 +570,44 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                 )
 
                 val useCloudForPlanning = cfg.routingMode != RoutingMode.LOCAL_FIRST || !localOnline
-                val milestones = TaskMilestonePlanner.planMilestones(goal, allowCloud = useCloudForPlanning)
-                var currentMilestoneIdx = 0
+                val immediateLaunchApp = if (cfg.executionMode == ExecutionMode.DRIVE) {
+                    TaskMilestonePlanner.extractImmediateLaunchApp(typedGoal)
+                } else null
+
+                // Parallel App Launch + Milestone Planning (saves 1.5–2s on multi-step commands)
+                val milestones: List<String>
+                var preLaunchedApp = false
+                if (immediateLaunchApp != null) {
+                    appendLog("Speed", "INFO", "Parallel launch \"$immediateLaunchApp\" while planning milestones")
+                    milestones = coroutineScope {
+                        val planDeferred = async {
+                            TaskMilestonePlanner.planMilestones(goal, allowCloud = useCloudForPlanning)
+                        }
+                        val launchSnap = engine.captureUiTree(cfg)
+                        val beforeLaunch = SkyRootAccessibilityService.lastUiChangeUptimeMs
+                        val launchOut = engine.executeAction(
+                            action = AgentAction(action = "open_app", appName = immediateLaunchApp, reason = "Parallel launch $immediateLaunchApp"),
+                            snapshot = launchSnap,
+                            settings = cfg,
+                            onTargetBox = { HudOverlayBus.emitTargetBox(it) },
+                            onPointerMove = { x, y, lbl -> HudOverlayBus.emitPointerMove(x, y, BrainSource.LOCAL, lbl) },
+                            onTapHighlight = { x, y, lbl -> HudOverlayBus.emitTapRipple(x, y, BrainSource.LOCAL, lbl) },
+                            onSwipeHighlight = { x1, y1, x2, y2, lbl -> HudOverlayBus.emitSwipeTrail(x1, y1, x2, y2, BrainSource.LOCAL, lbl) }
+                        )
+                        if (launchOut.success) {
+                            preLaunchedApp = true
+                            SkyRootAccessibilityService.awaitUiChange(afterUptimeMs = beforeLaunch, timeoutMs = 1500L)
+                            appendLog("Speed", "INFO", "Parallel launch ready: ${launchOut.summary}")
+                        }
+                        planDeferred.await()
+                    }
+                } else {
+                    milestones = TaskMilestonePlanner.planMilestones(goal, allowCloud = useCloudForPlanning)
+                }
+
+                var currentMilestoneIdx = if (
+                    preLaunchedApp && milestones.size > 1 && milestones.first().lowercase().startsWith("open ")
+                ) 1 else 0
                 if (milestones.size > 1) {
                     appendLog(
                         "Milestones",
@@ -391,7 +616,7 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                     )
                     showFloatingNotice(
                         title = "Chhotu Plan (${milestones.size} Steps)",
-                        message = "1/${milestones.size}: ${milestones.first()}",
+                        message = "${currentMilestoneIdx + 1}/${milestones.size}: ${milestones[currentMilestoneIdx]}",
                         isError = false
                     )
                 }
@@ -431,12 +656,24 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                     if (cfg.changeGatedCapture && cycle > 1) {
                         val changed = changeDetector.hasUiChanged(snapshot, null)
                         if (!changed) {
-                            appendLog("ChangeGate", "INFO", "Screen unchanged on cycle $cycle; waiting 450ms")
-                            delay(450)
+                            appendLog("ChangeGate", "INFO", "Screen unchanged on cycle $cycle; waiting for UI event")
+                            SkyRootAccessibilityService.awaitUiChange(timeoutMs = 420L)
                             snapshot = engine.captureUiTree(cfg)
                             _liveTreePreview.value = snapshot
                             lastSnapshot = snapshot
                         }
+                    }
+
+                    // Auto-show numbered badges when duplicate buttons appear (e.g., 3x "Add to Cart")
+                    val dupBadges = NumberedBadgeHelper.buildBadgesForSnapshot(snapshot, includeAllInteractive = false)
+                    if (dupBadges.size >= 2) {
+                        HudOverlayBus.emitNumberedBadges(dupBadges)
+                    } else if (HudOverlayBus.state.value.numberedBadges.isNotEmpty()) {
+                        HudOverlayBus.clearNumberedBadges()
+                    }
+
+                    if (cfg.privacyShieldEnabled && PrivacyGuard.isSensitiveBankingApp(snapshot.packageName)) {
+                        appendLog("Privacy", "WARN", "Banking/UPI screen detected (${snapshot.packageName}) — Vision screenshots blocked")
                     }
 
                     val screenSig = "${snapshot.packageName}:${snapshot.toPromptPayload(35).hashCode()}"
@@ -491,6 +728,8 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                         localReachable = localOnline,
                         milestoneContext = milestoneCtx,
                         sessionContext = sessionCtx,
+                        userMemoryContext = userMemoryContext,
+                        sameScreenCycles = sameScreenCycles,
                         capture540pFallback = { engine.capture540pFallback(cfg) },
                         onStreamingAction = { brain, action ->
                             if (stopStreamingNow) return@routeAndStream
@@ -530,6 +769,7 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                                 text = action.reason.ifBlank { action.action }
                             )
 
+                            val beforeActionChange = SkyRootAccessibilityService.lastUiChangeUptimeMs
                             val outcome = engine.executeAction(
                                 action = action,
                                 snapshot = snapshot,
@@ -541,6 +781,9 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                                     HudOverlayBus.emitSwipeTrail(x1, y1, x2, y2, brain, lbl)
                                 }
                             )
+                            if (outcome.success && action.action in listOf("tap", "find", "find_or_scroll", "enter")) {
+                                voiceFeedback.playEarcon(Earcon.TAP)
+                            }
 
                             appendLog(
                                 "Exec",
@@ -701,9 +944,11 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                                     stopStreamingNow = true
                                 }
                             } else if (!stopStreamingNow && action.action == "open_app") {
-                                delay(950)
+                                SkyRootAccessibilityService.awaitUiChange(afterUptimeMs = beforeActionChange, timeoutMs = 1500L)
+                                delay(80L)
                             } else if (!stopStreamingNow) {
-                                delay(260)
+                                SkyRootAccessibilityService.awaitUiChange(afterUptimeMs = beforeActionChange, timeoutMs = 350L)
+                                delay(50L)
                             }
                         }
                     )
@@ -716,7 +961,7 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                     if (finished || stopStreamingNow) {
                         break
                     }
-                    delay(500)
+                    SkyRootAccessibilityService.awaitUiChange(timeoutMs = 360L)
                 }
 
                 if (!finished && cfg.executionMode == ExecutionMode.DRIVE) {
@@ -755,21 +1000,43 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                     summary = displaySummary,
                     steps = traces.toList()
                 )
-                val meaningfulStep = traces.lastOrNull {
+                val extractedFact = MemoryAndSkillMatcher.extractFactFromSnapshot(typedGoal, lastSnapshot)
+                val meaningfulSteps = traces.filter {
                     it.outcomeOk && it.action.action !in listOf("done", "milestone_done", "noop", "wait")
                 }
+                val meaningfulStep = meaningfulSteps.lastOrNull()
                 if (meaningfulStep != null) {
-                    if (sessionMemory.size >= 5) sessionMemory.removeFirst()
+                    if (sessionMemory.size >= 7) sessionMemory.removeFirst()
                     sessionMemory.addLast(
                         TurnMemory(
                             goal = typedGoal,
                             packageName = lastSnapshot?.packageName.orEmpty(),
                             lastAction = "${meaningfulStep.action.action}: ${meaningfulStep.outcomeDetail}",
+                            lastExtractedFact = extractedFact,
                             timestampMs = System.currentTimeMillis()
                         )
                     )
+                    if (extractedFact.isNotBlank()) {
+                        appendLog("Memory", "INFO", "Carried working fact: $extractedFact")
+                    }
+                }
+                if (!isPreviewMode && !isQuietNoop && finished &&
+                    meaningfulSteps.size >= 2 &&
+                    MemoryAndSkillMatcher.isReusableSkillGoal(typedGoal) &&
+                    !PrivacyGuard.isSensitiveBankingApp(lastSnapshot?.packageName.orEmpty())
+                ) {
+                    val seqJson = MemoryAndSkillMatcher.serializeActionsToJson(meaningfulSteps.map { it.action })
+                    telemetryRepo.saveSkill(
+                        goalPattern = MemoryAndSkillMatcher.normalizeGoalPattern(typedGoal),
+                        rawGoalExample = typedGoal,
+                        packageName = lastSnapshot?.packageName.orEmpty(),
+                        actionSequenceJson = seqJson
+                    )
+                    appendLog("SkillCache", "INFO", "Saved reusable skill (${meaningfulSteps.size} steps) for zero-LLM replay")
                 }
                 if (!isPreviewMode && !isQuietNoop) {
+                    voiceFeedback.playEarcon(Earcon.DONE)
+                    voiceFeedback.speak(displaySummary.take(110))
                     showFloatingNotice(
                         title = "Chhotu Done ✓",
                         message = displaySummary.take(90),
@@ -811,6 +1078,8 @@ class SkyRootViewModel(application: Application) : AndroidViewModel(application)
                     steps = traces.toList()
                 )
                 val shortPopup = displayMsg.lineSequence().firstOrNull().orEmpty().take(96)
+                voiceFeedback.playEarcon(Earcon.ERROR)
+                voiceFeedback.speak(shortPopup.ifBlank { "Task failed" })
                 showFloatingNotice(
                     title = if (displayMsg.startsWith("Stuck:", ignoreCase = true)) "SkyRoot Stuck" else "SkyRoot Notice",
                     message = shortPopup.ifBlank { "Task could not complete." },

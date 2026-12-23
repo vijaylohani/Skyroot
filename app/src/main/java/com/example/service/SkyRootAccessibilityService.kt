@@ -24,7 +24,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.system.measureTimeMillis
 
@@ -43,9 +45,22 @@ class SkyRootAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
-        if ("inputmethod" !in pkg.lowercase() && pkg != packageName) {
+        if (event == null) return
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() }
+        if (pkg != null && "inputmethod" !in pkg.lowercase() && pkg != packageName) {
             lastKnownPackage = pkg
+        }
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        ) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastUiEventEmitMs >= 50L) {
+                lastUiEventEmitMs = now
+                lastUiChangeUptimeMs = now
+                _uiChangedEvents.tryEmit(now)
+            }
         }
     }
 
@@ -128,19 +143,21 @@ class SkyRootAccessibilityService : AccessibilityService() {
                     rect.top < screenHeight
 
                 if (visible) {
-                    val text = node.text?.toString().orEmpty()
+                    val rawText = node.text?.toString().orEmpty()
                     val desc = node.contentDescription?.toString().orEmpty()
                     val resId = node.viewIdResourceName.orEmpty()
                     val cls = node.className?.toString().orEmpty()
                     val clickable = node.isClickable
                     val editable = node.isEditable
                     val scrollable = node.isScrollable
+                    val isPass = node.isPassword
+                    val text = if (isPass && rawText.isNotBlank()) "[REDACTED_PASSWORD]" else rawText
 
                     if (pkg.isEmpty() && !node.packageName.isNullOrBlank()) {
                         pkg = node.packageName.toString()
                     }
 
-                    val include = clickable || editable || scrollable || text.isNotBlank() || desc.isNotBlank()
+                    val include = clickable || editable || scrollable || text.isNotBlank() || desc.isNotBlank() || isPass
                     if (include) {
                         nodes.add(
                             UiNode(
@@ -158,7 +175,8 @@ class SkyRootAccessibilityService : AccessibilityService() {
                                 clickable = clickable,
                                 editable = editable,
                                 scrollable = scrollable,
-                                bounds = "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]"
+                                bounds = "[${rect.left},${rect.top}][${rect.right},${rect.bottom}]",
+                                isPassword = isPass
                             )
                         )
                     }
@@ -198,6 +216,22 @@ class SkyRootAccessibilityService : AccessibilityService() {
             clickableNode = clickableNode.parent
         }
         return (clickableNode ?: target).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    fun performScrollForwardInActiveWindow(): Boolean {
+        val root = rootInActiveWindow ?: findTopApplicationWindowRoot() ?: return false
+        val scrollable = findFirstScrollable(root) ?: return false
+        return scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+    }
+
+    private fun findFirstScrollable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isScrollable && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstScrollable(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun findMatchingNode(node: AccessibilityNodeInfo?, q: String): AccessibilityNodeInfo? {
@@ -354,6 +388,12 @@ class SkyRootAccessibilityService : AccessibilityService() {
         var lastKnownPackage: String = ""
 
         @Volatile
+        private var lastUiEventEmitMs: Long = 0L
+
+        @Volatile
+        var lastUiChangeUptimeMs: Long = 0L
+
+        @Volatile
         private var _instance: SkyRootAccessibilityService? = null
 
         val instance: SkyRootAccessibilityService?
@@ -364,5 +404,17 @@ class SkyRootAccessibilityService : AccessibilityService() {
 
         private val _hardwareVoiceTriggers = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
         val hardwareVoiceTriggers: SharedFlow<Unit> = _hardwareVoiceTriggers.asSharedFlow()
+
+        private val _uiChangedEvents = MutableSharedFlow<Long>(extraBufferCapacity = 32)
+        val uiChangedEvents: SharedFlow<Long> = _uiChangedEvents.asSharedFlow()
+
+        suspend fun awaitUiChange(afterUptimeMs: Long = lastUiChangeUptimeMs, timeoutMs: Long = 350L): Boolean {
+            if (_instance == null) return false
+            if (lastUiChangeUptimeMs > afterUptimeMs) return true
+            return withTimeoutOrNull(timeoutMs) {
+                uiChangedEvents.first { it > afterUptimeMs }
+                true
+            } ?: false
+        }
     }
 }

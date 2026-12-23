@@ -31,6 +31,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +49,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.AgentRunEntity
 import com.example.data.AgentStepEntity
+import com.example.data.AppSkillEntity
+import com.example.data.UserMemoryEntity
 import com.example.model.DiagnosticLogEntry
 import com.example.model.UiTreeSnapshot
 import com.example.ui.theme.AmberWarn
@@ -66,11 +70,16 @@ import java.util.Locale
 @Composable
 fun InspectorScreen(
     recentRuns: List<AgentRunEntity>,
+    savedSkills: List<AppSkillEntity> = emptyList(),
+    userMemories: List<UserMemoryEntity> = emptyList(),
     liveTree: UiTreeSnapshot?,
     diagnosticLogs: List<DiagnosticLogEntry>,
     observeSteps: (Long) -> Flow<List<AgentStepEntity>>,
     onCaptureLiveTree: () -> Unit,
     onReplayGoal: (String) -> Unit,
+    onAddMemory: (alias: String, value: String, category: String) -> Unit = { _, _, _ -> },
+    onDeleteMemory: (Long) -> Unit = {},
+    onDeleteSkill: (Long) -> Unit = {},
     onClearHistory: () -> Unit,
     onClearLogs: () -> Unit,
     modifier: Modifier = Modifier
@@ -254,6 +263,17 @@ fun InspectorScreen(
                         }
                     }
                 }
+            }
+
+            item {
+                PersistentBrainCard(
+                    savedSkills = savedSkills,
+                    userMemories = userMemories,
+                    onReplaySkill = onReplayGoal,
+                    onDeleteSkill = onDeleteSkill,
+                    onAddMemory = onAddMemory,
+                    onDeleteMemory = onDeleteMemory
+                )
             }
 
             item {
@@ -534,3 +554,193 @@ private fun RunDetailInspector(
         }
     }
 }
+
+@Composable
+private fun PersistentBrainCard(
+    savedSkills: List<AppSkillEntity>,
+    userMemories: List<UserMemoryEntity>,
+    onReplaySkill: (String) -> Unit,
+    onDeleteSkill: (Long) -> Unit,
+    onAddMemory: (alias: String, value: String, category: String) -> Unit,
+    onDeleteMemory: (Long) -> Unit
+) {
+    var aliasInput by remember { mutableStateOf("") }
+    var valueInput by remember { mutableStateOf("") }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, SurfaceBorder),
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Persistent Brain · Skills (${savedSkills.size}) & Memory (${userMemories.size})",
+                style = MaterialTheme.typography.titleMedium,
+                color = LimeLocal
+            )
+            Text(
+                text = "Cached macros replay with 0 cloud calls. Aliases (e.g. Ammi → Mom) are injected automatically.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = aliasInput,
+                    onValueChange = { aliasInput = it },
+                    label = { Text("Alias") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = LimeLocal,
+                        unfocusedBorderColor = SurfaceBorder
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("memory_alias_input")
+                )
+                OutlinedTextField(
+                    value = valueInput,
+                    onValueChange = { valueInput = it },
+                    label = { Text("Value") },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CyanPulse,
+                        unfocusedBorderColor = SurfaceBorder
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("memory_value_input")
+                )
+            }
+
+            Button(
+                onClick = {
+                    val a = aliasInput.trim()
+                    val v = valueInput.trim()
+                    if (a.isNotEmpty() && v.isNotEmpty()) {
+                        onAddMemory(a, v, "ALIAS")
+                        aliasInput = ""
+                        valueInput = ""
+                    }
+                },
+                enabled = aliasInput.isNotBlank() && valueInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = LimeLocal,
+                    contentColor = ObsidianBg
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("add_memory_button")
+            ) {
+                Text("Save Memory Alias", fontWeight = FontWeight.Bold)
+            }
+
+            if (userMemories.isNotEmpty()) {
+                userMemories.take(6).forEach { mem ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ObsidianBg,
+                        border = BorderStroke(1.dp, SurfaceBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${mem.aliasKey} → ${mem.resolvedValue}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CyanPulse,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onDeleteMemory(mem.id) },
+                                modifier = Modifier.testTag("delete_memory_${mem.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteOutline,
+                                    contentDescription = "Delete memory",
+                                    tint = CoralVision
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (savedSkills.isNotEmpty()) {
+                Text(
+                    text = "Zero-LLM Saved Skills",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SkyCloud
+                )
+                savedSkills.take(5).forEach { skill ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ObsidianBg,
+                        border = BorderStroke(1.dp, SurfaceBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = skill.rawGoalExample,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${skill.packageName.ifBlank { "multi-app" }} · ${skill.successCount}x hits",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LimeLocal
+                                )
+                            }
+                            IconButton(
+                                onClick = { onReplaySkill(skill.rawGoalExample) },
+                                modifier = Modifier.testTag("replay_skill_${skill.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = "Replay skill",
+                                    tint = LimeLocal
+                                )
+                            }
+                            IconButton(
+                                onClick = { onDeleteSkill(skill.id) },
+                                modifier = Modifier.testTag("delete_skill_${skill.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteOutline,
+                                    contentDescription = "Delete skill",
+                                    tint = CoralVision
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

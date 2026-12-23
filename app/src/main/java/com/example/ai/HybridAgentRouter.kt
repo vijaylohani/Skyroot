@@ -31,6 +31,8 @@ class HybridAgentRouter(
         localReachable: Boolean,
         milestoneContext: String = "",
         sessionContext: String = "",
+        userMemoryContext: String = "",
+        sameScreenCycles: Int = 0,
         capture540pFallback: suspend () -> Bitmap?,
         onStreamingAction: suspend (BrainSource, AgentAction) -> Unit
     ): RoutedStreamPlan {
@@ -51,25 +53,38 @@ class HybridAgentRouter(
             )
         }
 
-        // 1. XML-First, Vision-Second: if UI hierarchy is empty, try 540p screenshot fallback
-        if (snapshot.nodes.isEmpty() && settings.xmlFirstVisionSecond) {
+        val cloudSafeSnapshot = if (settings.privacyShieldEnabled) {
+            PrivacyGuard.sanitizeForCloud(snapshot)
+        } else {
+            snapshot
+        }
+        val combinedSessionCtx = listOf(userMemoryContext, sessionContext)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+
+        // 1. Smart Vision Trigger (empty XML, sparse/unlabeled Flutter/Instagram/WebView, or stuck same screen)
+        val wantsVision = settings.xmlFirstVisionSecond &&
+            shouldTriggerVisionFallback(cloudSafeSnapshot, sameScreenCycles) &&
+            !(settings.privacyShieldEnabled && PrivacyGuard.shouldBlockVisionScreenshot(snapshot))
+
+        if (wantsVision) {
             val bitmap = capture540pFallback()
             if (bitmap != null) {
                 val res = cloudClient.streamPlan(
                     settings = settings,
                     goal = goal,
-                    snapshot = snapshot,
+                    snapshot = cloudSafeSnapshot,
                     recentHistory = recentHistory,
                     visionBitmap = bitmap,
                     milestoneContext = milestoneContext,
-                    sessionContext = sessionContext,
+                    sessionContext = combinedSessionCtx,
                     onActionLine = { act -> onStreamingAction(BrainSource.VISION, act) }
                 )
                 return RoutedStreamPlan(
                     actions = res.actions,
                     brainSource = BrainSource.VISION,
                     inferenceMs = res.latencyMs,
-                    routerNote = "XML empty -> Vision 540p (${res.modelUsed}, ${res.latencyMs}ms)",
+                    routerNote = "Smart Vision 540p (${res.modelUsed}, ${res.latencyMs}ms)",
                     usedVisionFallback = true
                 )
             }
@@ -107,11 +122,11 @@ class HybridAgentRouter(
         val cloudRes = cloudClient.streamPlan(
             settings = settings,
             goal = goal,
-            snapshot = snapshot,
+            snapshot = cloudSafeSnapshot,
             recentHistory = recentHistory,
             visionBitmap = null,
             milestoneContext = milestoneContext,
-            sessionContext = sessionContext,
+            sessionContext = combinedSessionCtx,
             onActionLine = { act -> onStreamingAction(BrainSource.CLOUD, act) }
         )
         val note = if (shouldTryLocal) {
@@ -140,6 +155,25 @@ class HybridAgentRouter(
     }
 
     companion object {
+        fun countLabeledInteractiveNodes(snapshot: UiTreeSnapshot): Int =
+            snapshot.nodes.count { node ->
+                (node.clickable || node.editable) &&
+                    (node.text.isNotBlank() || node.contentDesc.isNotBlank())
+            }
+
+        /**
+         * Smart Vision Fallback: triggers on empty trees, sparse/unlabeled Flutter/Instagram/WebView
+         * screens (<3 labeled interactive controls), or when the UI has been stuck unchanged for >=1 cycle.
+         */
+        fun shouldTriggerVisionFallback(snapshot: UiTreeSnapshot, sameScreenCycles: Int): Boolean {
+            if (snapshot.packageName == "transitioning_window" || snapshot.packageName == "no_a11y_bridge") {
+                return false
+            }
+            if (snapshot.nodes.isEmpty()) return true
+            if (countLabeledInteractiveNodes(snapshot) < 3) return true
+            return sameScreenCycles >= 1
+        }
+
         private val multiStepTokens = setOf(
             "and", "or", "aur", "then", "fir", "phir", "usme", "usmein", "mein", "me",
             "pe", "par", "desktop", "site", "search", "play", "scroll", "swipe", "check",

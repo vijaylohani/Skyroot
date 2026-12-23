@@ -11,7 +11,9 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.ai.BargeInAction
 import com.example.ai.SpokenIntentClassifier
+import com.example.ai.VoiceBargeInMatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -198,21 +200,12 @@ class WakeWordEngine(private val context: Context) {
                         continue
                     }
 
-                    if (pausedForAgent) {
-                        if (inSpeech) {
-                            inSpeech = false
-                            speechPeakRms = 0.0
-                            speechBuffer.reset()
-                        }
-                        preRoll.clear()
-                        HudOverlayBus.setVoiceLevel(0f)
-                        continue
-                    }
-
                     val rms = computeRms(shortBuf, readCount)
                     val frameBytes = shortsToLittleEndianBytes(shortBuf, readCount)
                     val now = System.currentTimeMillis()
                     warmupFrames++
+
+                    val bargeInActive = pausedForAgent
 
                     if (!inSpeech) {
                         val alpha = if (warmupFrames < 25) 0.16 else 0.06
@@ -225,7 +218,12 @@ class WakeWordEngine(private val context: Context) {
                         speechPeakRms = max(speechPeakRms, rms)
                     }
 
-                    val startThreshold = max(noiseFloor * 1.72, noiseFloor + 115.0).coerceIn(190.0, 3400.0)
+                    // Raise gate while agent is running so TTS/speaker audio doesn't self-trigger barge-in.
+                    val startThreshold = if (bargeInActive) {
+                        max(noiseFloor * 2.2, noiseFloor + 180.0).coerceIn(280.0, 3800.0)
+                    } else {
+                        max(noiseFloor * 1.72, noiseFloor + 115.0).coerceIn(190.0, 3400.0)
+                    }
                     val baseSustain = (noiseFloor * 1.35 + 45.0).coerceIn(135.0, 2600.0)
                     val mediaDropFloor = if (noiseFloor > 240.0) speechPeakRms * 0.48 else 0.0
                     val activeThreshold = if (inSpeech) max(baseSustain, mediaDropFloor) else startThreshold
@@ -263,7 +261,7 @@ class WakeWordEngine(private val context: Context) {
 
                             if (speechDuration >= MIN_SPEECH_MS && pcm.size > SAMPLE_RATE_HZ / 2) {
                                 val wav = SpokenIntentClassifier.pcm16ToWav(pcm, SAMPLE_RATE_HZ, 1)
-                                enqueueOrClassify(wav, speechDuration)
+                                enqueueOrClassify(wav, speechDuration, isBargeInCandidate = bargeInActive)
                             }
                         }
                     } else {
@@ -288,14 +286,14 @@ class WakeWordEngine(private val context: Context) {
         }
     }
 
-    private fun enqueueOrClassify(wavBytes: ByteArray, speechDurationMs: Long) {
+    private fun enqueueOrClassify(wavBytes: ByteArray, speechDurationMs: Long, isBargeInCandidate: Boolean) {
         if (classifyingInFlight.compareAndSet(false, true)) {
             engineScope.launch {
                 try {
-                    processUtterance(wavBytes, speechDurationMs)
+                    processUtterance(wavBytes, speechDurationMs, isBargeInCandidate)
                     while (true) {
                         val next = pendingUtterance.getAndSet(null) ?: break
-                        processUtterance(next.first, next.second)
+                        processUtterance(next.first, next.second, pausedForAgent)
                     }
                 } finally {
                     classifyingInFlight.set(false)
@@ -306,15 +304,38 @@ class WakeWordEngine(private val context: Context) {
         }
     }
 
-    private suspend fun processUtterance(wavBytes: ByteArray, speechDurationMs: Long) {
+    private suspend fun processUtterance(
+        wavBytes: ByteArray,
+        speechDurationMs: Long,
+        isBargeInCandidate: Boolean
+    ) {
         val activePkg = SkyRootAccessibilityService.lastKnownPackage
-        HudOverlayBus.emitVoiceDiagnostic("INFO", "Heard ${speechDurationMs}ms speech (${wavBytes.size / 1024}KB) -> classifying...")
+        HudOverlayBus.emitVoiceDiagnostic(
+            "INFO",
+            "Heard ${speechDurationMs}ms speech (${wavBytes.size / 1024}KB) -> ${if (isBargeInCandidate) "barge-in check" else "classifying"}..."
+        )
         try {
             val result = SpokenIntentClassifier.classifyAudio(wavBytes, activePkg)
             Log.d(
                 TAG,
-                "Heard=\"${result.transcript}\" isCmd=${result.isCommandForPhone} cmd=\"${result.command}\" reason=${result.reason}"
+                "Heard=\"${result.transcript}\" isCmd=${result.isCommandForPhone} cmd=\"${result.command}\" bargeIn=$isBargeInCandidate reason=${result.reason}"
             )
+            if (isBargeInCandidate || pausedForAgent) {
+                val action = VoiceBargeInMatcher.matchBargeIn(result.transcript)
+                if (action != null) {
+                    HudOverlayBus.emitVoiceDiagnostic("WARN", "Barge-in $action: \"${result.transcript}\"")
+                    when (action) {
+                        BargeInAction.STOP -> {
+                            HudOverlayBus.sendCommand(HudCommand.STOP_AGENT)
+                            HudOverlayBus.emitBargeIn(result.transcript)
+                        }
+                        BargeInAction.CORRECTION -> {
+                            HudOverlayBus.emitBargeIn(result.transcript)
+                        }
+                    }
+                }
+                return
+            }
             if (result.transcript.isNotBlank()) {
                 val tag = if (result.isCommandForPhone) "CMD: ${result.command}" else "IGNORED (${result.reason})"
                 HudOverlayBus.emitVoiceDiagnostic("INFO", "Heard \"${result.transcript}\" -> $tag")

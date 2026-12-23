@@ -195,6 +195,57 @@ class AgentExecutionEngine(private val context: Context) {
                     }
                 }
 
+                "find_or_scroll" -> {
+                    val q = action.targetQuery.orEmpty()
+                    var currentSnap = snapshot
+                    var hit = currentSnap.findBestMatch(q)
+                    var scrollAttempts = 0
+                    while (hit == null && scrollAttempts < 4) {
+                        scrollAttempts++
+                        val marker = SkyRootAccessibilityService.lastUiChangeUptimeMs
+                        val scrolled = if (a11y != null && a11y.performScrollForwardInActiveWindow()) {
+                            true
+                        } else {
+                            dispatchSwipe(w / 2, (h * 0.74f).toInt(), w / 2, (h * 0.28f).toInt(), useRoot, a11y)
+                        }
+                        if (!scrolled) break
+                        SkyRootAccessibilityService.awaitUiChange(afterUptimeMs = marker, timeoutMs = 280L)
+                        delay(80)
+                        currentSnap = captureUiTree(settings)
+                        hit = currentSnap.findBestMatch(q)
+                    }
+                    if (hit != null) {
+                        tapX = hit.centerX
+                        tapY = hit.centerY
+                        onTargetBox(
+                            TargetBoxOverlay(
+                                left = hit.left,
+                                top = hit.top,
+                                right = hit.right,
+                                bottom = hit.bottom,
+                                label = "find_or_scroll: ${hit.bestLabel()}",
+                                isDryRun = false
+                            )
+                        )
+                        onPointerMove(hit.centerX, hit.centerY, q)
+                        delay(90)
+                        onTapHighlight(hit.centerX, hit.centerY, "TAP \"$q\"")
+                        ok = if (mode == ExecutionMode.BACKGROUND && a11y != null) {
+                            a11y.clickNodeInBackground(q)
+                        } else {
+                            dispatchTap(hit.centerX, hit.centerY, useRoot, a11y)
+                        }
+                        summary = if (ok) {
+                            "Found \"$q\" after $scrollAttempts scroll(s) & tapped (${hit.centerX},${hit.centerY})"
+                        } else {
+                            "Found \"$q\" but tap failed (${hit.centerX},${hit.centerY})"
+                        }
+                    } else {
+                        ok = false
+                        summary = "\"$q\" not found after $scrollAttempts local scroll(s)"
+                    }
+                }
+
                 "tap" -> {
                     val x = (resolvedX ?: (w / 2)).coerceIn(0, w)
                     val y = (resolvedY ?: (h / 2)).coerceIn(0, h)

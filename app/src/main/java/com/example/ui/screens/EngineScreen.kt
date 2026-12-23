@@ -306,6 +306,20 @@ fun EngineScreen(
                         testTag = "toggle_safety_gate",
                         onCheckedChange = { v -> onUpdateSettings { it.copy(safetyGateEnabled = v) } }
                     )
+                    SettingToggleRow(
+                        title = "Spoken Replies & Earcons (TTS)",
+                        subtitle = "Play subtle wake/tap/done sounds and short spoken completion replies",
+                        checked = settings.voiceRepliesEnabled,
+                        testTag = "toggle_voice_replies",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(voiceRepliesEnabled = v) } }
+                    )
+                    SettingToggleRow(
+                        title = "Privacy Shield (Mask Passwords / UPI)",
+                        subtitle = "Redact PIN/OTP/card numbers and block Vision screenshots on banking apps",
+                        checked = settings.privacyShieldEnabled,
+                        testTag = "toggle_privacy_shield",
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(privacyShieldEnabled = v) } }
+                    )
 
                     Text(
                         text = "Planner Backend",

@@ -1,13 +1,20 @@
 package com.example
 
 import com.example.agent.AgentExecutionEngine
+import com.example.ai.BargeInAction
 import com.example.ai.FreefallDslParser
 import com.example.ai.GeminiQuotaTracker
 import com.example.ai.HybridAgentRouter
+import com.example.ai.MemoryAndSkillMatcher
+import com.example.ai.NumberedBadgeHelper
+import com.example.ai.PrivacyGuard
 import com.example.ai.SafetyGate
 import com.example.ai.SpokenIntentClassifier
 import com.example.ai.TaskMilestonePlanner
+import com.example.ai.VoiceBargeInMatcher
 import com.example.ai.WakeWordMatcher
+import com.example.data.AppSkillEntity
+import com.example.data.UserMemoryEntity
 import com.example.model.AgentAction
 import com.example.model.GeminiModelTier
 import com.example.model.UiNode
@@ -254,5 +261,107 @@ class SkyRootLogicTest {
         assertNull(HybridAgentRouter.tryDeterministicFastPlan("Open Settings and check battery usage"))
         assertNull(HybridAgentRouter.tryDeterministicFastPlan("Flipkart pe phone ka cover check kr"))
         assertNull(HybridAgentRouter.tryDeterministicFastPlan("vijay"))
+    }
+
+    @Test
+    fun privacyGuardMasksSecretsAndBlocksBankingVision() {
+        val bankSnap = UiTreeSnapshot(
+            packageName = "com.phonepe.app",
+            nodes = listOf(
+                UiNode(1, "4321", "", "password_field", "EditText", 0, 0, 400, 100, 200, 50, true, true, false, "[0,0][400,100]", isPassword = true),
+                UiNode(2, "OTP: 994422 for card 4111 2222 3333 4444", "", "", "TextView", 0, 120, 600, 200, 300, 160, false, false, false, "[0,120][600,200]")
+            ),
+            source = "Test",
+            captureMs = 3L,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertTrue(PrivacyGuard.isSensitiveBankingApp(bankSnap.packageName))
+        assertTrue(PrivacyGuard.shouldBlockVisionScreenshot(bankSnap))
+        val sanitized = PrivacyGuard.sanitizeForCloud(bankSnap)
+        assertEquals("[REDACTED_PASSWORD]", sanitized.nodes[0].text)
+        assertFalse(sanitized.nodes[1].text.contains("994422"))
+        assertFalse(sanitized.nodes[1].text.contains("4111 2222"))
+    }
+
+    @Test
+    fun memoryAndSkillMatcherRoundTripsMatchesAndExtractsFacts() {
+        val pattern = MemoryAndSkillMatcher.normalizeGoalPattern("YouTube pe Chaiya Chaiya play karo")
+        val actions = listOf(
+            AgentAction(action = "open_app", appName = "YouTube", rawJson = "open \"YouTube\""),
+            AgentAction(action = "find_or_scroll", targetQuery = "Search", rawJson = "find_or_scroll \"Search\"")
+        )
+        val json = MemoryAndSkillMatcher.serializeActionsToJson(actions)
+        val parsed = MemoryAndSkillMatcher.deserializeActionsFromJson(json)
+        assertEquals(2, parsed.size)
+        assertEquals("find_or_scroll", parsed[1].action)
+
+        val skill = AppSkillEntity(
+            id = 1L,
+            goalPattern = pattern,
+            rawGoalExample = "YouTube pe Chaiya Chaiya play karo",
+            packageName = "com.google.android.youtube",
+            actionSequenceJson = json
+        )
+        assertNotNull(MemoryAndSkillMatcher.findBestMatchingSkill("YouTube pe chaiya chaiya play kr", listOf(skill)))
+
+        val memories = listOf(
+            UserMemoryEntity(id = 1, aliasKey = "ammi", resolvedValue = "Mom", category = "CONTACT"),
+            UserMemoryEntity(id = 2, aliasKey = "mera browser", resolvedValue = "Brave", category = "APP")
+        )
+        val ranked = MemoryAndSkillMatcher.selectTopRelevantMemories("Ammi ko message bhejo", memories, topK = 1)
+        assertEquals("ammi", ranked.first().aliasKey)
+
+        val productSnap = UiTreeSnapshot(
+            packageName = "com.flipkart.android",
+            nodes = listOf(
+                UiNode(1, "Silicone Phone Cover Black", "", "", "TextView", 0, 0, 600, 80, 300, 40, false, false, false, "[0,0][600,80]"),
+                UiNode(2, "₹299", "", "", "TextView", 0, 90, 200, 150, 100, 120, false, false, false, "[0,90][200,150]")
+            ),
+            source = "Test",
+            captureMs = 4L,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        val fact = MemoryAndSkillMatcher.extractFactFromSnapshot("flipkart cover price check", productSnap)
+        assertTrue(fact.contains("₹299"))
+    }
+
+    @Test
+    fun numberedBadgesBargeInSmartVisionAndParallelLaunchWork() {
+        val dupSnap = UiTreeSnapshot(
+            packageName = "com.flipkart.android",
+            nodes = listOf(
+                UiNode(1, "Add to Cart", "", "", "Button", 10, 100, 300, 180, 155, 140, true, false, false, "[10,100][300,180]"),
+                UiNode(2, "Add to Cart", "", "", "Button", 10, 400, 300, 480, 155, 440, true, false, false, "[10,400][300,480]"),
+                UiNode(3, "Add to Cart", "", "", "Button", 10, 700, 300, 780, 155, 740, true, false, false, "[10,700][300,780]")
+            ),
+            source = "Test",
+            captureMs = 2L,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        val badges = NumberedBadgeHelper.buildBadgesForSnapshot(dupSnap, includeAllInteractive = false)
+        assertEquals(3, badges.size)
+        assertEquals(440, NumberedBadgeHelper.resolveNumberedBadgeChoice("2 dabao", badges)?.centerY)
+        assertEquals(440, NumberedBadgeHelper.resolveNumberedBadgeChoice("doosra", badges)?.centerY)
+        assertEquals(140, NumberedBadgeHelper.resolveNumberedBadgeChoice("tap 1", badges)?.centerY)
+
+        assertEquals(BargeInAction.STOP, VoiceBargeInMatcher.matchBargeIn("ruk ja"))
+        assertEquals(BargeInAction.CORRECTION, VoiceBargeInMatcher.matchBargeIn("nahi doosra wala"))
+        assertNull(VoiceBargeInMatcher.matchBargeIn("open youtube"))
+
+        val emptySnap = dupSnap.copy(nodes = emptyList())
+        val sparseSnap = dupSnap.copy(nodes = dupSnap.nodes.take(2))
+        assertTrue(HybridAgentRouter.shouldTriggerVisionFallback(emptySnap, sameScreenCycles = 0))
+        assertTrue(HybridAgentRouter.shouldTriggerVisionFallback(sparseSnap, sameScreenCycles = 0))
+        assertFalse(HybridAgentRouter.shouldTriggerVisionFallback(dupSnap, sameScreenCycles = 0))
+        assertTrue(HybridAgentRouter.shouldTriggerVisionFallback(dupSnap, sameScreenCycles = 1))
+
+        val findOrScroll = FreefallDslParser.parseLine("find_or_scroll \"Battery usage\"")
+        assertEquals("find_or_scroll", findOrScroll?.action)
+        assertEquals("Battery usage", findOrScroll?.targetQuery)
+
+        assertEquals("Flipkart", TaskMilestonePlanner.extractImmediateLaunchApp("Flipkart pe phone cover search kar"))
     }
 }

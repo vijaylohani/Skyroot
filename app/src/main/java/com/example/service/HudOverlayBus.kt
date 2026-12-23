@@ -1,6 +1,7 @@
 package com.example.service
 
 import com.example.model.BrainSource
+import com.example.model.NumberedBadgeOverlay
 import com.example.model.TargetBoxOverlay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,10 +73,12 @@ data class HudState(
     val latestRipple: TapRippleEvent? = null,
     val latestSwipe: SwipeTrailEvent? = null,
     val targetBox: TargetBoxOverlay? = null,
+    val numberedBadges: List<NumberedBadgeOverlay> = emptyList(),
+    val voiceFeedbackEnabled: Boolean = true,
     val activeNotice: HudBannerNotice? = null
 ) {
     val isHudVisible: Boolean
-        get() = agentActive || previewActive || wakePhase == WakeVoicePhase.CAPTURING_COMMAND
+        get() = agentActive || previewActive || wakePhase == WakeVoicePhase.CAPTURING_COMMAND || numberedBadges.isNotEmpty()
 }
 
 enum class HudCommand {
@@ -97,6 +100,16 @@ object HudOverlayBus {
     private val _voiceDiagnostics = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
     val voiceDiagnostics: SharedFlow<Pair<String, String>> = _voiceDiagnostics.asSharedFlow()
 
+    private val _bargeInEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val bargeInEvents: SharedFlow<String> = _bargeInEvents.asSharedFlow()
+
+    fun emitBargeIn(transcript: String) {
+        val clean = transcript.trim()
+        if (clean.isNotEmpty()) {
+            _bargeInEvents.tryEmit(clean)
+        }
+    }
+
     fun emitVoiceDiagnostic(level: String, message: String) {
         _voiceDiagnostics.tryEmit(level to message)
     }
@@ -106,7 +119,8 @@ object HudOverlayBus {
         brainPill: Boolean,
         tapRipple: Boolean,
         floatingMicOrb: Boolean,
-        wakeWordEnabled: Boolean = _state.value.wakeWordEnabled
+        wakeWordEnabled: Boolean = _state.value.wakeWordEnabled,
+        voiceFeedbackEnabled: Boolean = _state.value.voiceFeedbackEnabled
     ) {
         val currentMode = _state.value.topCircleMode
         val nextMode = when {
@@ -120,6 +134,7 @@ object HudOverlayBus {
             tapRippleEnabled = tapRipple,
             floatingMicOrbEnabled = floatingMicOrb,
             wakeWordEnabled = wakeWordEnabled,
+            voiceFeedbackEnabled = voiceFeedbackEnabled,
             topCircleMode = nextMode
         )
     }
@@ -222,6 +237,16 @@ object HudOverlayBus {
 
     fun emitTargetBox(box: TargetBoxOverlay?) {
         _state.value = _state.value.copy(targetBox = box)
+    }
+
+    fun emitNumberedBadges(badges: List<NumberedBadgeOverlay>) {
+        _state.value = _state.value.copy(numberedBadges = badges)
+    }
+
+    fun clearNumberedBadges() {
+        if (_state.value.numberedBadges.isNotEmpty()) {
+            _state.value = _state.value.copy(numberedBadges = emptyList())
+        }
     }
 
     fun sendCommand(cmd: HudCommand) {

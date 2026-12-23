@@ -63,6 +63,7 @@ class CloudAiClient {
             Allowed commands:
               open "AppName"
               find "Exact or partial visible button/text"
+              find_or_scroll "Off-screen button/text to locate locally by scrolling"
               tap X Y
               long_press X Y
               swipe X1 Y1 X2 Y2
@@ -135,20 +136,25 @@ class CloudAiClient {
         sessionContext: String = "",
         onActionLine: suspend (AgentAction) -> Unit
     ): CloudStreamResult {
+        val safeSnapshot = if (settings.privacyShieldEnabled) {
+            PrivacyGuard.sanitizeForCloud(snapshot)
+        } else {
+            snapshot
+        }
         return when {
             settings.cloudProvider == CloudProvider.TERMUX_WS && visionBitmap == null -> {
-                streamFromTermuxWebSocket(settings, goal, snapshot, recentHistory, milestoneContext, sessionContext, onActionLine)
+                streamFromTermuxWebSocket(settings, goal, safeSnapshot, recentHistory, milestoneContext, sessionContext, onActionLine)
             }
             settings.cloudProvider == CloudProvider.GROQ_OPENAI &&
                 settings.customCloudApiKey.isNotBlank() &&
                 visionBitmap == null -> {
-                streamFromOpenAiCompatible(settings, goal, snapshot, recentHistory, milestoneContext, sessionContext, onActionLine)
+                streamFromOpenAiCompatible(settings, goal, safeSnapshot, recentHistory, milestoneContext, sessionContext, onActionLine)
             }
             else -> {
                 streamFromFirebaseAi(
                     settings.geminiModelTier,
                     goal,
-                    snapshot,
+                    safeSnapshot,
                     recentHistory,
                     visionBitmap,
                     milestoneContext,

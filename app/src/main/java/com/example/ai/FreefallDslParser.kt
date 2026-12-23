@@ -61,6 +61,17 @@ object FreefallDslParser {
                 )
             }
 
+            "find_or_scroll", "scroll_find", "locate" -> {
+                val query = tokens.drop(1).joinToString(" ").trim().trim('"')
+                if (query.isBlank()) null
+                else AgentAction(
+                    action = "find_or_scroll",
+                    targetQuery = query,
+                    reason = "Find or scroll to \"$query\"",
+                    rawJson = line
+                )
+            }
+
             "tap", "click" -> {
                 val x = tokens.getOrNull(1)?.toIntOrNull()
                 val y = tokens.getOrNull(2)?.toIntOrNull()
@@ -224,6 +235,14 @@ object SafetyGate {
         }.lowercase()
 
         val matched = RISKY_KEYWORDS.firstOrNull { kw -> kw in targetText }
-        return matched?.let { "Sensitive action detected (\"$it\"). Confirm before executing." }
+        if (matched != null) {
+            return "Sensitive action detected (\"$matched\"). Confirm before executing."
+        }
+        if (PrivacyGuard.isSensitiveBankingApp(snapshot.packageName) &&
+            action.action in setOf("tap", "find", "find_or_scroll", "type", "enter")
+        ) {
+            return "Banking/UPI app (${snapshot.packageName}) protected — confirm this action before continuing."
+        }
+        return null
     }
 }

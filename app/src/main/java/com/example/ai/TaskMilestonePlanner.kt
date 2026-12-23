@@ -183,6 +183,43 @@ object TaskMilestonePlanner {
         return listOf(clean)
     }
 
+    /**
+     * Extracts the target app name from multi-step goals like "Flipkart pe X search kar"
+     * or "Open YouTube and play chaiya chaiya" so we can launch the app in parallel while
+     * milestone planning runs (saving 1.5–2s per task).
+     */
+    fun extractImmediateLaunchApp(goal: String): String? {
+        val lower = " ${goal.trim().lowercase()} "
+        val knownApps = listOf(
+            "flipkart" to "Flipkart",
+            "amazon" to "Amazon",
+            "youtube" to "YouTube",
+            "chrome" to "Chrome",
+            "whatsapp" to "WhatsApp",
+            "instagram" to "Instagram",
+            "settings" to "Settings",
+            "gemini" to "Gemini",
+            "chatgpt" to "ChatGPT",
+            "spotify" to "Spotify",
+            "zomato" to "Zomato",
+            "swiggy" to "Swiggy",
+            "myntra" to "Myntra",
+            "telegram" to "Telegram",
+            "gmail" to "Gmail",
+            "maps" to "Maps",
+            "brave" to "Brave",
+            "calculator" to "Calculator"
+        )
+        val firstMatch = knownApps
+            .mapNotNull { (kw, label) ->
+                val idx = lower.indexOf(" $kw ")
+                val hit = if (idx >= 0) idx else lower.indexOf(kw)
+                if (hit >= 0) hit to label else null
+            }
+            .minByOrNull { it.first }
+        return firstMatch?.second
+    }
+
     fun formatPromptContext(milestones: List<String>, activeIndex: Int): String {
         if (milestones.size <= 1) return ""
         val safeIdx = activeIndex.coerceIn(0, milestones.lastIndex)

@@ -41,6 +41,7 @@ import androidx.core.graphics.toColorInt
 import com.example.MainActivity
 import com.example.R
 import com.example.model.BrainSource
+import com.example.model.NumberedBadgeOverlay
 import com.example.model.TargetBoxOverlay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,8 @@ class SkyRootOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var windowManager: WindowManager
     private lateinit var wakeEngine: WakeWordEngine
+    private var voiceFeedback: VoiceFeedbackManager? = null
+    private var lastWakePhase: WakeVoicePhase = WakeVoicePhase.OFF
 
     private var edgeRippleView: GlowAndPointerOverlayView? = null
     private var statusDotLayout: LinearLayout? = null
@@ -89,9 +92,17 @@ class SkyRootOverlayService : Service() {
 
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         wakeEngine = WakeWordEngine(this)
+        voiceFeedback = VoiceFeedbackManager(this)
 
         scope.launch {
             HudOverlayBus.state.collectLatest { hud ->
+                voiceFeedback?.setEnabled(hud.voiceFeedbackEnabled)
+                if (hud.wakePhase == WakeVoicePhase.CAPTURING_COMMAND &&
+                    lastWakePhase != WakeVoicePhase.CAPTURING_COMMAND
+                ) {
+                    voiceFeedback?.playEarcon(Earcon.WAKE)
+                }
+                lastWakePhase = hud.wakePhase
                 syncOverlays(hud)
                 val shouldListen = hud.wakeWordEnabled && hud.topCircleMode == TopCircleMode.LISTENING
                 wakeEngine.setEnabled(
@@ -103,6 +114,7 @@ class SkyRootOverlayService : Service() {
         scope.launch {
             HudOverlayBus.commands.collect { cmd ->
                 if (cmd == HudCommand.VOICE_TRIGGER) {
+                    voiceFeedback?.playEarcon(Earcon.WAKE)
                     wakeEngine.triggerDirectCommandCapture()
                 }
             }
@@ -185,6 +197,8 @@ class SkyRootOverlayService : Service() {
         if (::wakeEngine.isInitialized) {
             wakeEngine.destroy()
         }
+        voiceFeedback?.release()
+        voiceFeedback = null
         if (::windowManager.isInitialized) {
             removeAllOverlays()
         }
@@ -222,20 +236,23 @@ class SkyRootOverlayService : Service() {
         }
 
         val isGeminiVoiceGlow = hud.wakePhase == WakeVoicePhase.CAPTURING_COMMAND
-        val showCanvas = hud.isHudVisible && (
+        val hasBadges = hud.numberedBadges.isNotEmpty()
+        val showCanvas = (hud.isHudVisible || hasBadges) && (
             hud.glowingEdgeEnabled ||
                 isGeminiVoiceGlow ||
                 hud.tapRippleEnabled ||
                 hud.targetBox != null ||
                 hud.latestPointer != null ||
-                hud.latestSwipe != null
+                hud.latestSwipe != null ||
+                hasBadges
             )
         if (showCanvas) {
             ensureEdgeView()
             edgeRippleView?.apply {
-                showEdgeGlow = isGeminiVoiceGlow || (hud.glowingEdgeEnabled && hud.isHudVisible)
+                showEdgeGlow = isGeminiVoiceGlow || (hud.glowingEdgeEnabled && (hud.agentActive || hud.previewActive))
                 geminiVoiceGlow = isGeminiVoiceGlow
                 setBrainColors(hud.brainSource)
+                setNumberedBadges(hud.numberedBadges)
 
                 if (hud.tapRippleEnabled) {
                     val ptr = hud.latestPointer
@@ -873,6 +890,7 @@ private class GlowAndPointerOverlayView(context: Context) : View(context) {
 
     private var activeBox: TargetBoxOverlay? = null
     private var boxStartMs = 0L
+    private var activeBadges: List<NumberedBadgeOverlay> = emptyList()
 
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -918,6 +936,20 @@ private class GlowAndPointerOverlayView(context: Context) : View(context) {
         color = "#A3E635".toColorInt()
         typeface = Typeface.MONOSPACE
         textSize = 28f
+    }
+    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = "#F00B1221".toColorInt()
+    }
+    private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+        color = "#22D3EE".toColorInt()
+    }
+    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = "#A3E635".toColorInt()
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
     }
 
     // Preallocated objects to avoid DrawAllocation lint warnings
@@ -995,6 +1027,13 @@ private class GlowAndPointerOverlayView(context: Context) : View(context) {
         activeBox = null
         boxStartMs = 0L
         invalidate()
+    }
+
+    fun setNumberedBadges(badges: List<NumberedBadgeOverlay>) {
+        if (activeBadges != badges) {
+            activeBadges = badges
+            invalidate()
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -1189,6 +1228,22 @@ private class GlowAndPointerOverlayView(context: Context) : View(context) {
                 keepAnimating = true
             } else {
                 pointerStartMs = 0L
+            }
+        }
+
+        // 5. Numbered Overlay Badges ([1], [2], [3]) for duplicate/disambiguation voice taps
+        if (activeBadges.isNotEmpty()) {
+            val pillW = 30f * density
+            val pillH = 26f * density
+            badgeTextPaint.textSize = 13.5f * density
+            for (badge in activeBadges) {
+                val bx = badge.left.toFloat().coerceIn(6f * density, w - pillW - 6f * density)
+                val by = badge.top.toFloat().coerceIn(18f * density, h - pillH - 6f * density)
+                labelRect.set(bx, by, bx + pillW, by + pillH)
+                canvas.drawRoundRect(labelRect, 10f * density, 10f * density, badgeBgPaint)
+                canvas.drawRoundRect(labelRect, 10f * density, 10f * density, badgeBorderPaint)
+                val textY = by + pillH * 0.68f
+                canvas.drawText(badge.number.toString(), bx + pillW / 2f, textY, badgeTextPaint)
             }
         }
 
